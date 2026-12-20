@@ -88,4 +88,6 @@ After the reboot, you can delete `/boot/original-*.img`.
 
 ## License
 
-GPL-2.0-or-later, the license of the kernel file that the patch changes (`libata-scsi.c`).
+Copyright 2026 David Dreschner
+
+GPL-2.0-or-later, the license of the kernel file that the patch changes (`libata-scsi.c`). The text is in [`LICENSE`](LICENSE).
