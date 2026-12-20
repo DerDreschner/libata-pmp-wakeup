@@ -1,0 +1,98 @@
+diff --git a/ata/libata-scsi.c b/ata/libata-scsi.c
+index fc6d740..9d96071 100644
+--- a/ata/libata-scsi.c
++++ b/ata/libata-scsi.c
+@@ -1777,6 +1777,68 @@ enum scsi_timeout_action ata_scsi_requeue_deferred_qc(struct ata_port *ap,
+ 	return action;
+ }
+ 
++/* Not in libata.h, because DKMS uses that file from the kernel headers. */
++#define ATA_PFLAG_PORT_DEFERRED	(1U << 23) /* cmd refused, port was busy */
++
++static void ata_scsi_run_link_queue(struct ata_link *link)
++{
++	struct scsi_device *sdev = link->device[0].sdev;
++	struct request_queue *q;
++
++	if (!sdev)
++		return;
++
++	/*
++	 * On removal, the SCSI layer destroys the queue before
++	 * ata_scsi_sdev_destroy() clears dev->sdev. The reference makes
++	 * blk_mq_destroy_queue() wait until the queue has been run. If there
++	 * are no references left, the queue has no commands either.
++	 */
++	q = sdev->request_queue;
++	if (!percpu_ref_tryget(&q->q_usage_counter))
++		return;
++	blk_mq_run_hw_queues(q, true);
++	percpu_ref_put(&q->q_usage_counter);
++}
++
++/*
++ * Once the port is idle, run the queues of the links that may have had a
++ * command refused with ATA_DEFER_PORT. blk-mq only reruns the queue of @link,
++ * which just completed a command. The others would have to wait for a delayed
++ * retry.
++ *
++ * Start with the link after @link. The first queue usually gets the port, so a
++ * fixed order could starve the last links.
++ */
++static void ata_scsi_run_deferred_links(struct ata_link *link)
++{
++	struct ata_port *ap = link->ap;
++	int i, pmp;
++
++	if (likely(!(ap->pflags & ATA_PFLAG_PORT_DEFERRED)))
++		return;
++
++	/* If EH is scheduled, the SCSI layer runs all queues when it is done. */
++	if (ap->nr_active_links || ata_port_eh_scheduled(ap))
++		return;
++
++	/*
++	 * If a link has reserved the port, the commands of all others would be
++	 * refused again. Keep the flag set for them.
++	 */
++	if (ap->excl_link) {
++		ata_scsi_run_link_queue(ap->excl_link);
++		return;
++	}
++
++	ap->pflags &= ~ATA_PFLAG_PORT_DEFERRED;
++
++	for (i = 1; i < ap->nr_pmp_links; i++) {
++		pmp = (link->pmp + i) % ap->nr_pmp_links;
++		ata_scsi_run_link_queue(&ap->pmp_link[pmp]);
++	}
++}
++
+ static void ata_scsi_schedule_deferred_qc(struct ata_link *link)
+ {
+ 	struct ata_queued_cmd *qc = link->deferred_qc;
+@@ -1784,6 +1846,8 @@ static void ata_scsi_schedule_deferred_qc(struct ata_link *link)
+ 
+ 	lockdep_assert_held(ap->lock);
+ 
++	ata_scsi_run_deferred_links(link);
++
+ 	/*
+ 	 * If we have a deferred qc, then qc_defer() is defined and we can use
+ 	 * this callback to determine if this qc is good to go, unless EH has
+@@ -1897,7 +1961,14 @@ static int ata_scsi_qc_issue(struct ata_port *ap, struct ata_queued_cmd *qc)
+ 		ret = SCSI_MLQUEUE_DEVICE_BUSY;
+ 		goto free_qc;
+ 	case ATA_DEFER_PORT:
+-		ret = SCSI_MLQUEUE_HOST_BUSY;
++		/*
++		 * Block only this device. SCSI_MLQUEUE_HOST_BUSY would also
++		 * stop the link using the port and the queues run by
++		 * ata_scsi_run_deferred_links(), until the SCSI layer has
++		 * completed all active commands.
++		 */
++		ap->pflags |= ATA_PFLAG_PORT_DEFERRED;
++		ret = SCSI_MLQUEUE_DEVICE_BUSY;
+ 		goto free_qc;
+ 	default:
+ 		WARN_ON_ONCE(1);
