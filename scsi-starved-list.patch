@@ -1,0 +1,141 @@
+diff --git a/scsi/Makefile b/scsi/Makefile
+index 1313ddf..c7da00f 100644
+--- a/scsi/Makefile
++++ b/scsi/Makefile
+@@ -193,7 +193,7 @@ $(obj)/scsi_sysfs.o: $(obj)/scsi_devinfo_tbl.c
+ quiet_cmd_bflags = GEN     $@
+ 	cmd_bflags = sed -n 's/.*define *BLIST_\([A-Z0-9_]*\) *.*/BLIST_FLAG_NAME(\1),/p' $< > $@
+ 
+-$(obj)/scsi_devinfo_tbl.c: include/scsi/scsi_devinfo.h FORCE
++$(obj)/scsi_devinfo_tbl.c: $(srctree)/include/scsi/scsi_devinfo.h FORCE
+ 	$(call if_changed,bflags)
+ 
+ targets +=  scsi_devinfo_tbl.c
+diff --git a/scsi/scsi_lib.c b/scsi/scsi_lib.c
+index fdf7cb3..61981c1 100644
+--- a/scsi/scsi_lib.c
++++ b/scsi/scsi_lib.c
+@@ -470,15 +470,6 @@ static inline bool scsi_target_is_busy(struct scsi_target *starget)
+ 	return false;
+ }
+ 
+-static inline bool scsi_host_is_busy(struct Scsi_Host *shost)
+-{
+-	if (atomic_read(&shost->host_blocked) > 0)
+-		return true;
+-	if (shost->host_self_blocked)
+-		return true;
+-	return false;
+-}
+-
+ static void scsi_starved_list_run(struct Scsi_Host *shost)
+ {
+ 	LIST_HEAD(starved_list);
+@@ -496,12 +487,14 @@ static void scsi_starved_list_run(struct Scsi_Host *shost)
+ 		 * starved queues, call blk_run_queue. scsi_request_fn
+ 		 * drops the queue_lock and can add us back to the
+ 		 * starved_list.
++		 * scsi_host_queue_ready() checks host_blocked, and counts it
++		 * down if no command is active.
+ 		 *
+ 		 * host_lock protects the starved_list and starved_entry.
+ 		 * scsi_request_fn must get the host_lock before checking
+ 		 * or modifying starved_list or starved_entry.
+ 		 */
+-		if (scsi_host_is_busy(shost))
++		if (shost->host_self_blocked)
+ 			break;
+ 
+ 		sdev = list_entry(starved_list.next,
+@@ -1458,6 +1451,44 @@ out_dec:
+ 	return 0;
+ }
+ 
++/*
++ * Bit in scsi_cmnd.state, after those in scsi_cmnd.h: scsi_host_starved() must
++ * not run the queue right away again because of this command.
++ */
++#define SCMD_STATE_RERUN	2
++
++/*
++ * The host can't take @cmd now. Put @sdev on the starved list, so that the next
++ * completion on the host runs its queue again. If no command is active any
++ * more, run the queue right away. With @once, do that only one time until
++ * scsi_prepare_cmd() resets the state of @cmd.
++ */
++static void scsi_host_starved(struct scsi_device *sdev, struct scsi_cmnd *cmd,
++			      bool once)
++{
++	struct Scsi_Host *shost = sdev->host;
++
++	/* scsi_host_busy() below must not count @cmd. */
++	scsi_dec_host_busy(shost, cmd);
++
++	spin_lock_irq(shost->host_lock);
++	if (list_empty(&sdev->starved_entry))
++		list_add_tail(&sdev->starved_entry, &shost->starved_list);
++	spin_unlock_irq(shost->host_lock);
++
++	/*
++	 * The last active command may have completed before @sdev was on the
++	 * list. Pairs with the barrier described in scsi_run_queue_async().
++	 */
++	smp_mb();
++	/* scsi_unblock_requests() runs all queues. */
++	if (shost->host_self_blocked || scsi_host_busy(shost))
++		return;
++	if (once && __test_and_set_bit(SCMD_STATE_RERUN, &cmd->state))
++		return;
++	kblockd_schedule_work(&sdev->requeue_work);
++}
++
+ /*
+  * scsi_host_queue_ready: if we can send requests to shost, return 1 else
+  * return 0. We must end up running the queue again whenever 0 is
+@@ -1499,10 +1530,8 @@ static inline int scsi_host_queue_ready(struct request_queue *q,
+ 	return 1;
+ 
+ starved:
+-	spin_lock_irq(shost->host_lock);
+-	if (list_empty(&sdev->starved_entry))
+-		list_add_tail(&sdev->starved_entry, &shost->starved_list);
+-	spin_unlock_irq(shost->host_lock);
++	scsi_host_starved(sdev, cmd, false);
++	return 0;
+ out_dec:
+ 	scsi_dec_host_busy(shost, cmd);
+ 	return 0;
+@@ -1833,6 +1862,7 @@ static blk_status_t scsi_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	struct scsi_device *sdev = q->queuedata;
+ 	struct Scsi_Host *shost = sdev->host;
+ 	struct scsi_cmnd *cmd = blk_mq_rq_to_pdu(req);
++	bool was_blocked;
+ 	blk_status_t ret;
+ 	int reason;
+ 
+@@ -1856,6 +1886,8 @@ static blk_status_t scsi_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 			ret = BLK_STS_OFFLINE;
+ 		goto out_dec_target_busy;
+ 	}
++	/* scsi_host_queue_ready() may unblock the host. */
++	was_blocked = atomic_read(&shost->host_blocked) > 0;
+ 	if (!scsi_host_queue_ready(q, shost, sdev, cmd))
+ 		goto out_dec_target_busy;
+ 
+@@ -1890,7 +1922,15 @@ static blk_status_t scsi_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	if (reason) {
+ 		scsi_set_blocked(cmd, reason);
+ 		ret = BLK_STS_RESOURCE;
+-		goto out_dec_host_busy;
++		if (reason != SCSI_MLQUEUE_HOST_BUSY)
++			goto out_dec_host_busy;
++		/*
++		 * If the host was blocked, this was a try without any active
++		 * command. Repeat it only once right away, so that it doesn't
++		 * become a loop. blk-mq retries later.
++		 */
++		scsi_host_starved(sdev, cmd, was_blocked);
++		goto out_dec_target_busy;
+ 	}
+ 
+ 	return BLK_STS_OK;
